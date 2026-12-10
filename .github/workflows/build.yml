@@ -17,6 +17,8 @@ jobs:
           mkdir -p app/src/main/java/com/directbridge/app
           cp -f MainActivity.kt app/src/main/java/com/directbridge/app/MainActivity.kt || true
           cp -f AndroidManifest.xml app/src/main/AndroidManifest.xml || true
+          sed -i '/^```/d' app/src/main/java/com/directbridge/app/MainActivity.kt || true
+          sed -i '/^```/d' app/src/main/AndroidManifest.xml || true
 
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -107,10 +109,11 @@ jobs:
           gradle-version: '8.9'
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: gradle assembleDebug --stacktrace
 
       - name: Upload DirectBridge APK
         uses: actions/upload-artifact@v4
         with:
           name: DirectBridge-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+          
