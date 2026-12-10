@@ -1,15 +1,23 @@
+```kotlin
 package com.directbridge.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -19,7 +27,9 @@ import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -54,6 +64,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -78,6 +89,23 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+// ============================================================================
+// DATA MODELS & APPROVAL STATE
+// ============================================================================
+
+enum class ClientApprovalStatus {
+    PENDING,
+    APPROVED,
+    BLOCKED
+}
+
+data class DeviceAccessRecord(
+    val ipAddress: String,
+    val displayName: String,
+    val status: ClientApprovalStatus,
+    val lastSeen: Long = System.currentTimeMillis()
+)
+
 data class PeerDeviceUi(
     val deviceName: String,
     val deviceAddress: String,
@@ -95,8 +123,11 @@ data class BroadcastUiState(
     val isBroadcasting: Boolean = false,
     val isStarting: Boolean = false,
     val isScanningPeers: Boolean = false,
+    val requireApproval: Boolean = true,
+    val accessRecords: List<DeviceAccessRecord> = emptyList(),
     val discoveredPeers: List<PeerDeviceUi> = emptyList(),
     val connectedClients: List<ConnectedClientUi> = emptyList(),
+    val joinedHostGateway: String? = null,
     val ssid: String = "Not Broadcasting",
     val passphrase: String = "••••••••",
     val gatewayIp: String = "192.168.49.1",
@@ -105,13 +136,19 @@ data class BroadcastUiState(
     val activeTunnels: Int = 0,
     val bytesDownloaded: Long = 0L,
     val bytesUploaded: Long = 0L,
-    val statusBanner: String = "Ready to broadcast phone network via Wi-Fi Direct",
+    val statusBanner: String = "Ready to broadcast phone network in background",
     val errorMessage: String? = null
 )
 
+// ============================================================================
+// EMBEDDED HTTP / HTTPS PROXY ENGINE WITH HOST APPROVAL GATE
+// ============================================================================
+
 class LocalNetworkProxyServer(
     private val context: Context,
-    private val port: Int = 8282
+    private val port: Int = 8282,
+    private val isApprovalRequired: () -> Boolean,
+    private val onPendingClient: (String) -> Unit
 ) {
     private var serverSocket: ServerSocket? = null
     private var executor: ExecutorService? = null
@@ -120,12 +157,29 @@ class LocalNetworkProxyServer(
     val activeConnections = AtomicInteger(0)
     val bytesDownloaded = AtomicLong(0L)
     val bytesUploaded = AtomicLong(0L)
+
     private val recentClientIps = ConcurrentHashMap<String, Long>()
+    private val clientAccessMap = ConcurrentHashMap<String, ClientApprovalStatus>()
 
     fun getActiveClientIps(): List<String> {
         val cutoff = System.currentTimeMillis() - 60_000L
         recentClientIps.entries.removeIf { it.value < cutoff }
         return recentClientIps.keys().toList()
+    }
+
+    fun getAccessSnapshot(): Map<String, ClientApprovalStatus> = HashMap(clientAccessMap)
+
+    fun approveIp(ip: String) {
+        clientAccessMap[ip] = ClientApprovalStatus.APPROVED
+    }
+
+    fun blockIp(ip: String) {
+        clientAccessMap[ip] = ClientApprovalStatus.BLOCKED
+    }
+
+    fun removeIp(ip: String) {
+        clientAccessMap.remove(ip)
+        recentClientIps.remove(ip)
     }
 
     fun start(onError: (String) -> Unit) {
@@ -142,7 +196,7 @@ class LocalNetworkProxyServer(
                 while (isRunning.get() && !server.isClosed) {
                     try {
                         val clientSocket = server.accept()
-                        clientSocket.soTimeout = 30_000
+                        clientSocket.soTimeout = 45_000
                         clientSocket.tcpNoDelay = true
                         executor?.execute { handleClient(clientSocket) }
                     } catch (_: Exception) {
@@ -179,15 +233,48 @@ class LocalNetworkProxyServer(
         return socket
     }
 
+    private fun checkOrAwaitApproval(clientIp: String): Boolean {
+        if (!isApprovalRequired()) {
+            clientAccessMap.putIfAbsent(clientIp, ClientApprovalStatus.APPROVED)
+            return true
+        }
+
+        val currentStatus = clientAccessMap[clientIp]
+        if (currentStatus == ClientApprovalStatus.APPROVED) return true
+        if (currentStatus == ClientApprovalStatus.BLOCKED) return false
+
+        val previous = clientAccessMap.putIfAbsent(clientIp, ClientApprovalStatus.PENDING)
+        if (previous == null) {
+            onPendingClient(clientIp)
+        }
+
+        val deadline = System.currentTimeMillis() + 45_000L
+        while (isRunning.get() && System.currentTimeMillis() < deadline) {
+            when (clientAccessMap[clientIp]) {
+                ClientApprovalStatus.APPROVED -> return true
+                ClientApprovalStatus.BLOCKED -> return false
+                else -> Thread.sleep(250)
+            }
+        }
+        return clientAccessMap[clientIp] == ClientApprovalStatus.APPROVED
+    }
+
     private fun handleClient(clientSocket: Socket) {
         activeConnections.incrementAndGet()
-        clientSocket.inetAddress?.hostAddress?.let { ip ->
-            recentClientIps[ip] = System.currentTimeMillis()
-        }
+        val clientIp = clientSocket.inetAddress?.hostAddress ?: "unknown"
+        recentClientIps[clientIp] = System.currentTimeMillis()
         var remoteSocket: Socket? = null
+
         try {
             val clientIn = BufferedInputStream(clientSocket.getInputStream())
             val clientOut = BufferedOutputStream(clientSocket.getOutputStream())
+
+            if (!checkOrAwaitApproval(clientIp)) {
+                val denied = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 42\r\nConnection: close\r\n\r\nDirectBridge: Connection awaiting approval"
+                clientOut.write(denied.toByteArray(StandardCharsets.ISO_8859_1))
+                clientOut.flush()
+                return
+            }
 
             val headerBytes = readHttpHeaders(clientIn) ?: return
             val headerText = String(headerBytes, StandardCharsets.ISO_8859_1)
@@ -327,1370 +414,131 @@ class LocalNetworkProxyServer(
     }
 }
 
-class DirectBridgeController(private val context: Context) {
-    private val wifiP2pManager = context.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-    private val channel: WifiP2pManager.Channel = wifiP2pManager.initialize(context, Looper.getMainLooper(), null)
-    private val proxyServer = LocalNetworkProxyServer(context, port = 8282)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+// ============================================================================
+// SINGLETON CONTROLLER & FOREGROUND SERVICE (KEEPS NETWORK ALIVE IN BACKGROUND)
+// ============================================================================
 
-    private val _uiState = MutableStateFlow(BroadcastUiState())
-    val uiState: StateFlow<BroadcastUiState> = _uiState.asStateFlow()
+object BridgeHolder {
+    @Volatile
+    private var instance: DirectBridgeController? = null
 
-    private var telemetryJob: Job? = null
-    private var receiverRegistered = false
-    private var lastP2pGroupClients: List<ConnectedClientUi> = emptyList()
+    fun get(context: Context): DirectBridgeController {
+        return instance ?: synchronized(this) {
+            instance ?: DirectBridgeController(context.applicationContext).also {
+                instance = it
+            }
+        }
+    }
+}
 
-    private val p2pReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context?, intent: Intent?) {
-            when (intent?.action) {
-                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> fetchGroupDetails()
-                WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> requestDiscoveredPeers()
-                WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION -> {
-                    val discoveryState = intent.getIntExtra(
-                        WifiP2pManager.EXTRA_DISCOVERY_STATE,
-                        WifiP2pManager.WIFI_P2P_DISCOVERY_STOPPED
-                    )
-                    val scanning = discoveryState == WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED
-                    _uiState.update { it.copy(isScanningPeers = scanning) }
-                }
-                WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                    val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
-                    if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED) {
-                        _uiState.update {
-                            it.copy(errorMessage = "Wi-Fi radio is turned off. Please enable Wi-Fi to broadcast.")
-                        }
-                    } else {
-                        _uiState.update { it.copy(errorMessage = null) }
+class DirectBridgeService : Service() {
+    companion object {
+        const val ACTION_START = "com.directbridge.app.ACTION_START"
+        const val ACTION_STOP = "com.directbridge.app.ACTION_STOP"
+        const val CHANNEL_STATUS = "directbridge_status_channel"
+        const val CHANNEL_APPROVAL = "directbridge_approval_channel"
+        const val NOTIF_ID_STATUS = 1001
+        const val NOTIF_ID_APPROVAL = 1002
+
+        fun startService(context: Context) {
+            val intent = Intent(context, DirectBridgeService::class.java).apply {
+                action = ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stopService(context: Context) {
+            val intent = Intent(context, DirectBridgeService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var serviceScope: CoroutineScope? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannels()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val controller = BridgeHolder.get(applicationContext)
+
+        if (intent?.action == ACTION_STOP) {
+            controller.stopBroadcastInternal()
+            releaseLocks()
+            serviceScope?.cancel()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        acquireLocks()
+        promoteToForeground("Starting background Wi-Fi Direct relay...")
+        controller.startBroadcastInternal()
+
+        serviceScope?.cancel()
+        serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main).apply {
+            launch {
+                controller.uiState.collect { state ->
+                    if (state.isBroadcasting) {
+                        val summary = "${state.ssid} • Proxy ${state.gatewayIp}:${state.proxyPort} • ${formatByteCount(state.bytesDownloaded)} ↓"
+                        updateStatusNotification(summary)
                     }
                 }
             }
         }
+
+        return START_STICKY
     }
 
-    init {
-        registerReceiver()
-        updateUpstreamNetworkStatus()
-    }
-
-    private fun registerReceiver() {
-        if (!receiverRegistered) {
-            val filter = IntentFilter().apply {
-                addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
-                addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
-                addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
-                addAction(WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION)
-            }
-            ContextCompat.registerReceiver(
-                context,
-                p2pReceiver,
-                filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED
+    private fun promoteToForeground(contentText: String) {
+        val notification = buildStatusNotification(contentText)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIF_ID_STATUS,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             )
-            receiverRegistered = true
-        }
-    }
-
-    fun updateUpstreamNetworkStatus() {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = cm.activeNetwork
-        val caps = cm.getNetworkCapabilities(network)
-        val status = when {
-            caps == null -> "No Upstream Internet Detected"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular Data Active (Standard APN)"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Upstream Wi-Fi Active"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Upstream Ethernet Active"
-            else -> "Connected (Standard Interface)"
-        }
-        _uiState.update { it.copy(upstreamStatus = status) }
-    }
-
-    @SuppressLint("MissingPermission")
-    fun startBroadcast() {
-        updateUpstreamNetworkStatus()
-        _uiState.update {
-            it.copy(
-                isStarting = true,
-                errorMessage = null,
-                statusBanner = "Initializing Wi-Fi Direct Access Point..."
-            )
-        }
-
-        wifiP2pManager.removeGroup(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = createAutonomousGroup()
-            override fun onFailure(reason: Int) = createAutonomousGroup()
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun createAutonomousGroup() {
-        wifiP2pManager.createGroup(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                proxyServer.start { proxyErr ->
-                    _uiState.update { it.copy(errorMessage = proxyErr) }
-                }
-
-                _uiState.update {
-                    it.copy(
-                        isBroadcasting = true,
-                        isStarting = false,
-                        statusBanner = "Broadcasting Network • Ready for Proxy Connections"
-                    )
-                }
-
-                scope.launch {
-                    repeat(8) {
-                        fetchGroupDetails()
-                        delay(450)
-                    }
-                }
-                startTelemetryLoop()
-            }
-
-            override fun onFailure(reason: Int) {
-                val reasonText = when (reason) {
-                    WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct is unsupported on this hardware."
-                    WifiP2pManager.BUSY -> "Wi-Fi hardware is busy. Toggle Wi-Fi off/on and retry."
-                    else -> "Failed to create Wi-Fi Direct group (Code $reason). Ensure Wi-Fi & Location/Nearby permissions are enabled."
-                }
-                _uiState.update {
-                    it.copy(
-                        isBroadcasting = false,
-                        isStarting = false,
-                        errorMessage = reasonText,
-                        statusBanner = "Broadcast Stopped"
-                    )
-                }
-            }
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun fetchGroupDetails() {
-        wifiP2pManager.requestGroupInfo(channel) { group: WifiP2pGroup? ->
-            if (group != null) {
-                lastP2pGroupClients = group.clientList.map { device ->
-                    ConnectedClientUi(
-                        name = device.deviceName.ifBlank { "Wi-Fi Direct Device" },
-                        address = device.deviceAddress ?: "Connected Peer",
-                        connectionType = "Wi-Fi Direct"
-                    )
-                }
-                _uiState.update {
-                    it.copy(
-                        isBroadcasting = true,
-                        isStarting = false,
-                        ssid = group.networkName ?: "DIRECT-Bridge",
-                        passphrase = group.passphrase ?: "Unavailable",
-                        connectedClients = mergeConnectedClients()
-                    )
-                }
-            }
-        }
-
-        wifiP2pManager.requestConnectionInfo(channel) { info: WifiP2pInfo? ->
-            val ownerIp = info?.groupOwnerAddress?.hostAddress
-            if (!ownerIp.isNullOrBlank()) {
-                _uiState.update { it.copy(gatewayIp = ownerIp) }
-            }
-        }
-    }
-
-    private fun mergeConnectedClients(): List<ConnectedClientUi> {
-        val combined = mutableListOf<ConnectedClientUi>()
-        combined.addAll(lastP2pGroupClients)
-        proxyServer.getActiveClientIps().forEach { ip ->
-            combined.add(
-                ConnectedClientUi(
-                    name = "Proxy Client ($ip)",
-                    address = ip,
-                    connectionType = "HTTP/HTTPS Proxy"
-                )
-            )
-        }
-        return combined
-    }
-
-    @SuppressLint("MissingPermission")
-    fun startPeerDiscovery() {
-        _uiState.update { it.copy(isScanningPeers = true, errorMessage = null) }
-        wifiP2pManager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = requestDiscoveredPeers()
-            override fun onFailure(reason: Int) {
-                val msg = when (reason) {
-                    WifiP2pManager.BUSY -> "Wi-Fi radio is busy scanning. Try again in a moment."
-                    WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct discovery is unsupported on this device."
-                    else -> "Peer discovery failed (Code $reason). Ensure Wi-Fi and Location/Nearby permissions are enabled."
-                }
-                _uiState.update { it.copy(isScanningPeers = false, errorMessage = msg) }
-            }
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    fun stopPeerDiscovery() {
-        wifiP2pManager.stopPeerDiscovery(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() { _uiState.update { it.copy(isScanningPeers = false) } }
-            override fun onFailure(reason: Int) { _uiState.update { it.copy(isScanningPeers = false) } }
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun requestDiscoveredPeers() {
-        wifiP2pManager.requestPeers(channel) { peers: WifiP2pDeviceList? ->
-            val mappedPeers = peers?.deviceList?.map { device ->
-                PeerDeviceUi(
-                    deviceName = device.deviceName.ifBlank { "Unnamed Device" },
-                    deviceAddress = device.deviceAddress ?: "",
-                    status = device.status,
-                    statusLabel = mapPeerStatus(device.status)
-                )
-            }?.sortedBy { it.status } ?: emptyList()
-
-            _uiState.update { it.copy(discoveredPeers = mappedPeers) }
-        }
-    }
-
-    private fun mapPeerStatus(status: Int): String {
-        return when (status) {
-            WifiP2pDevice.CONNECTED -> "Connected"
-            WifiP2pDevice.INVITED -> "Invited"
-            WifiP2pDevice.FAILED -> "Failed"
-            WifiP2pDevice.AVAILABLE -> "Available"
-            WifiP2pDevice.UNAVAILABLE -> "Unavailable"
-            else -> "Unknown"
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    fun connectToPeer(deviceAddress: String) {
-        if (deviceAddress.isBlank()) return
-
-        proxyServer.start { proxyErr ->
-            _uiState.update { it.copy(errorMessage = proxyErr) }
-        }
-        startTelemetryLoop()
-
-        val config = WifiP2pConfig().apply {
-            this.deviceAddress = deviceAddress
-            wps.setup = WpsInfo.PBC
-            groupOwnerIntent = 15
-        }
-
-        _uiState.update {
-            it.copy(
-                errorMessage = null,
-                statusBanner = "Sending direct connection invite..."
-            )
-        }
-
-        wifiP2pManager.connect(channel, config, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                _uiState.update {
-                    it.copy(statusBanner = "Invitation sent • Accept prompt on target device")
-                }
-                requestDiscoveredPeers()
-            }
-
-            override fun onFailure(reason: Int) {
-                _uiState.update {
-                    it.copy(
-                        errorMessage = "Direct connection failed (Code $reason). Try connecting via the Wi-Fi SSID & password instead."
-                    )
-                }
-            }
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    fun cancelPeerConnection() {
-        wifiP2pManager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = requestDiscoveredPeers()
-            override fun onFailure(reason: Int) {}
-        })
-    }
-
-    @SuppressLint("MissingPermission")
-    fun stopBroadcast() {
-        telemetryJob?.cancel()
-        proxyServer.stop()
-        stopPeerDiscovery()
-        lastP2pGroupClients = emptyList()
-        wifiP2pManager.removeGroup(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {}
-            override fun onFailure(reason: Int) {}
-        })
-
-        _uiState.update {
-            it.copy(
-                isBroadcasting = false,
-                isStarting = false,
-                isScanningPeers = false,
-                connectedClients = emptyList(),
-                ssid = "Not Broadcasting",
-                passphrase = "••••••••",
-                activeTunnels = 0,
-                statusBanner = "Broadcast Stopped"
-            )
-        }
-    }
-
-    private fun startTelemetryLoop() {
-        telemetryJob?.cancel()
-        telemetryJob = scope.launch {
-            while (isActive) {
-                updateUpstreamNetworkStatus()
-                _uiState.update {
-                    it.copy(
-                        activeTunnels = proxyServer.activeConnections.get(),
-                        bytesDownloaded = proxyServer.bytesDownloaded.get(),
-                        bytesUploaded = proxyServer.bytesUploaded.get(),
-                        connectedClients = mergeConnectedClients()
-                    )
-                }
-                delay(500)
-            }
-        }
-    }
-
-    fun destroy() {
-        stopBroadcast()
-        if (receiverRegistered) {
-            try {
-                context.unregisterReceiver(p2pReceiver)
-            } catch (_: Exception) {
-            }
-            receiverRegistered = false
-        }
-        scope.cancel()
-    }
-}
-
-class MainActivity : ComponentActivity() {
-    private lateinit var controller: DirectBridgeController
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        controller = DirectBridgeController(applicationContext)
-
-        setContent {
-            DirectBridgeTheme {
-                DirectBridgeScreen(controller = controller)
-            }
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        controller.destroy()
-    }
-}
-
-@Composable
-fun DirectBridgeTheme(content: @Composable () -> Unit) {
-    val darkTheme = isSystemInDarkTheme()
-    val colorScheme = if (darkTheme) {
-        darkColorScheme(
-            primary = Color(0xFF10B981),
-            onPrimary = Color(0xFF022C22),
-            primaryContainer = Color(0xFF064E3B),
-            secondary = Color(0xFF38BDF8),
-            background = Color(0xFF0B1120),
-            surface = Color(0xFF111827),
-            surfaceVariant = Color(0xFF1E293B),
-            onBackground = Color(0xFFF8FAFC),
-            onSurface = Color(0xFFF1F5F9),
-            onSurfaceVariant = Color(0xFF94A3B8),
-            error = Color(0xFFF87171)
-        )
-    } else {
-        lightColorScheme(
-            primary = Color(0xFF059669),
-            onPrimary = Color.White,
-            primaryContainer = Color(0xFFD1FAE5),
-            secondary = Color(0xFF0284C7),
-            background = Color(0xFFF8FAFC),
-            surface = Color.White,
-            surfaceVariant = Color(0xFFF1F5F9),
-            onBackground = Color(0xFF0F172A),
-            onSurface = Color(0xFF1E293B),
-            onSurfaceVariant = Color(0xFF64748B),
-            error = Color(0xFFDC2626)
-        )
-    }
-
-    MaterialTheme(
-        colorScheme = colorScheme,
-        content = content
-    )
-}
-
-@Composable
-fun DirectBridgeScreen(controller: DirectBridgeController) {
-    val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
-    val state by controller.uiState.collectAsState()
-
-    var showPassword by remember { mutableStateOf(true) }
-    var copiedLabel by remember { mutableStateOf<String?>(null) }
-    var showGuide by remember { mutableStateOf(true) }
-
-    val requiredPermissions = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
         } else {
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            )
+            startForeground(NOTIF_ID_STATUS, notification)
         }
     }
 
-    var hasPermissions by remember {
-        mutableStateOf(
-            requiredPermissions.all {
-                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-            }
+    private fun buildStatusNotification(contentText: String): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-    }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        hasPermissions = results.values.all { it }
-        if (hasPermissions) {
-            controller.startBroadcast()
-        }
-    }
-
-    LaunchedEffect(copiedLabel) {
-        if (copiedLabel != null) {
-            delay(2000)
-            copiedLabel = null
-        }
-    }
-
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text(
-                        text = "DirectBridge",
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = "Non-Tether Wi-Fi Direct Relay",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.border(
-                        1.dp,
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
-                        RoundedCornerShape(50)
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CellTower,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (state.upstreamStatus.contains("Cellular")) "Phone Data" else "Upstream OK",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            if (!hasPermissions) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 16.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
-                    )
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "Wi-Fi Direct Permission Required",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Android requires Nearby Wi-Fi Devices (or Location on older OS versions) to create an autonomous Wi-Fi Direct group.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(
-                            onClick = { permissionLauncher.launch(requiredPermissions) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary
-                            )
-                        ) {
-                            Text("Grant Permission")
-                        }
-                    }
-                }
-            }
-
-            state.errorMessage?.let { err ->
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 16.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.15f)
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Warning,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
-
-            BroadcastPowerHub(
-                isBroadcasting = state.isBroadcasting,
-                isStarting = state.isStarting,
-                statusText = state.statusBanner,
-                upstreamText = state.upstreamStatus,
-                onToggle = {
-                    if (!hasPermissions) {
-                        permissionLauncher.launch(requiredPermissions)
-                    } else if (state.isBroadcasting) {
-                        controller.stopBroadcast()
-                    } else {
-                        controller.startBroadcast()
-                    }
-                }
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "BROADCAST CREDENTIALS",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        if (copiedLabel != null) {
-                            Text(
-                                text = "Copied $copiedLabel!",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    CredentialRow(
-                        icon = Icons.Rounded.Wifi,
-                        label = "Wi-Fi Network (SSID)",
-                        value = state.ssid,
-                        isMonospace = true,
-                        onCopy = {
-                            if (state.isBroadcasting) {
-                                clipboardManager.setText(AnnotatedString(state.ssid))
-                                copiedLabel = "SSID"
-                            }
-                        }
-                    )
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(
-                                    text = "WPA2 Password",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = if (showPassword || !state.isBroadcasting) state.passphrase else "••••••••••••",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
-
-                        Row {
-                            IconButton(onClick = { showPassword = !showPassword }) {
-                                Icon(
-                                    imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = "Toggle Password Visibility",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    if (state.isBroadcasting) {
-                                        clipboardManager.setText(AnnotatedString(state.passphrase))
-                                        copiedLabel = "Password"
-                                    }
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "Copy Password",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Surface(
-                            modifier = Modifier
-                                .weight(1.4f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    clipboardManager.setText(AnnotatedString(state.gatewayIp))
-                                    copiedLabel = "Proxy IP"
-                                },
-                            color = MaterialTheme.colorScheme.surfaceVariant
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = "HTTP Proxy Host",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = state.gatewayIp,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    clipboardManager.setText(AnnotatedString(state.proxyPort.toString()))
-                                    copiedLabel = "Port"
-                                },
-                            color = MaterialTheme.colorScheme.surfaceVariant
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = "Proxy Port",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = state.proxyPort.toString(),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            DeviceDiscoveryCard(
-                isScanning = state.isScanningPeers,
-                discoveredPeers = state.discoveredPeers,
-                connectedClients = state.connectedClients,
-                onToggleScan = {
-                    if (!hasPermissions) {
-                        permissionLauncher.launch(requiredPermissions)
-                    } else if (state.isScanningPeers) {
-                        controller.stopPeerDiscovery()
-                    } else {
-                        controller.startPeerDiscovery()
-                    }
-                },
-                onConnectPeer = { address ->
-                    if (!hasPermissions) {
-                        permissionLauncher.launch(requiredPermissions)
-                    } else {
-                        controller.connectToPeer(address)
-                    }
-                },
-                onCancelInvite = {
-                    controller.cancelPeerConnection()
-                }
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                TelemetryCard(
-                    modifier = Modifier.weight(1f),
-                    title = "Active Tunnels",
-                    value = state.activeTunnels.toString(),
-                    icon = Icons.Rounded.SwapVert,
-                    accent = MaterialTheme.colorScheme.secondary
-                )
-                TelemetryCard(
-                    modifier = Modifier.weight(1f),
-                    title = "Downloaded",
-                    value = formatByteCount(state.bytesDownloaded),
-                    icon = Icons.Rounded.ArrowDownward,
-                    accent = MaterialTheme.colorScheme.primary
-                )
-                TelemetryCard(
-                    modifier = Modifier.weight(1f),
-                    title = "Uploaded",
-                    value = formatByteCount(state.bytesUploaded),
-                    icon = Icons.Rounded.ArrowUpward,
-                    accent = Color(0xFFF59E0B)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showGuide = !showGuide },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Info,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Client Setup Instructions",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        Icon(
-                            imageVector = if (showGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showGuide) {
-                        Column(modifier = Modifier.padding(top = 12.dp)) {
-                            GuideStep(
-                                number = "1",
-                                text = "On your laptop, tablet, or secondary phone, open Wi-Fi settings and connect to the SSID shown above using the WPA2 password."
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            GuideStep(
-                                number = "2",
-                                text = "In that device's Wi-Fi network details, set HTTP Proxy to Manual."
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            GuideStep(
-                                number = "3",
-                                text = "Enter Server/Host: ${state.gatewayIp} and Port: ${state.proxyPort}. All web and app traffic will now route over your phone's primary data connection."
-                            )
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-        }
-    }
-}
-
-@Composable
-fun DeviceDiscoveryCard(
-    isScanning: Boolean,
-    discoveredPeers: List<PeerDeviceUi>,
-    connectedClients: List<ConnectedClientUi>,
-    onToggleScan: () -> Unit,
-    onConnectPeer: (String) -> Unit,
-    onCancelInvite: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(modifier = Modifier.padding(18.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.Devices,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column {
-                        Text(
-                            text = "DEVICE DISCOVERY",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                            color = MaterialTheme.colorScheme.secondary
-                        )
-                        Text(
-                            text = if (isScanning) "Scanning nearby Wi-Fi Direct radios..." else "Scan & direct-pair nearby devices",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                FilledTonalButton(
-                    onClick = onToggleScan,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Icon(
-                        imageVector = if (isScanning) Icons.Rounded.Stop else Icons.Rounded.Radar,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isScanning) "Stop" else "Scan",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            if (connectedClients.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(14.dp))
-                Text(
-                    text = "CONNECTED DEVICES (${connectedClients.size})",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                connectedClients.forEach { client ->
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text(
-                                        text = client.name,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = "${client.connectionType} • ${client.address}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            if (discoveredPeers.isEmpty()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                ) {
-                    Text(
-                        text = if (isScanning) {
-                            "Searching for nearby Android, Windows, or Wi-Fi Direct devices..."
-                        } else {
-                            "No nearby Wi-Fi Direct peers listed yet. Tap Scan to discover nearby devices, or connect any device using the SSID & password above."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
-            } else {
-                discoveredPeers.forEachIndexed { index, peer ->
-                    if (index > 0) {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 8.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Smartphone,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = peer.deviceName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "${peer.statusLabel} • ${peer.deviceAddress}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = if (peer.status == WifiP2pDevice.CONNECTED) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                )
-                            }
-                        }
-
-                        when (peer.status) {
-                            WifiP2pDevice.AVAILABLE, WifiP2pDevice.FAILED -> {
-                                Button(
-                                    onClick = { onConnectPeer(peer.deviceAddress) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text(
-                                        text = "Connect",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                            WifiP2pDevice.INVITED -> {
-                                OutlinedButton(
-                                    onClick = onCancelInvite,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text(
-                                        text = "Cancel",
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                }
-                            }
-                            WifiP2pDevice.CONNECTED -> {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                ) {
-                                    Text(
-                                        text = "Paired",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun BroadcastPowerHub(
-    isBroadcasting: Boolean,
-    isStarting: Boolean,
-    statusText: String,
-    upstreamText: String,
-    onToggle: () -> Unit
-) {
-    val infiniteTransition = rememberInfiniteTransition(label = "radar")
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.32f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulseScale"
-    )
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulseAlpha"
-    )
-
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.size(164.dp)
-        ) {
-            if (isBroadcasting) {
-                Box(
-                    modifier = Modifier
-                        .size(130.dp)
-                        .scale(pulseScale)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = pulseAlpha))
-                )
-            }
-
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(130.dp)
-                    .clip(CircleShape)
-                    .background(
-                        brush = if (isBroadcasting) {
-                            Brush.linearGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary,
-                                    Color(0xFF059669)
-                                )
-                            )
-                        } else {
-                            Brush.linearGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.surfaceVariant,
-                                    MaterialTheme.colorScheme.surface
-                                )
-                            )
-                        }
-                    )
-                    .border(
-                        width = 3.dp,
-                        color = if (isBroadcasting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
-                        shape = CircleShape
-                    )
-                    .clickable(enabled = !isStarting) { onToggle() }
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Rounded.Podcasts,
-                        contentDescription = "Toggle Broadcast",
-                        modifier = Modifier.size(44.dp),
-                        tint = if (isBroadcasting) Color.White else MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = when {
-                            isStarting -> "STARTING"
-                            isBroadcasting -> "LIVE"
-                            else -> "START"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.2.sp,
-                        color = if (isBroadcasting) Color.White else MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Text(
-            text = statusText,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-            color = if (isBroadcasting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, DirectBridgeService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = "Upstream: $upstreamText",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-}
 
-@Composable
-fun CredentialRow(
-    icon: ImageVector,
-    label: String,
-    value: String,
-    isMonospace: Boolean = false,
-    onCopy: () -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.weight(1f)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = value,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = if (isMonospace) FontFamily.Monospace else FontFamily.Default,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            }
-        }
-        IconButton(onClick = onCopy) {
-            Icon(
-                imageVector = Icons.Rounded.ContentCopy,
-                contentDescription = "Copy $label",
-                tint = MaterialTheme.colorScheme.primary
-            )
-        }
+        return NotificationCompat.Builder(this, CHANNEL_STATUS)
+            .setContentTitle("DirectBridge Active in Background")
+            .setContentText(contentText)
+            .setSmallIcon(android.R.drawable.stat_sys_tether_wifi)
+            .setOngoing(true)
+            .setContentIntent(openAppIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Broadcast", stopIntent)
+            .build()
     }
-}
 
-@Composable
-fun TelemetryCard(
-    modifier: Modifier = Modifier,
-    title: String,
-    value: String,
-    icon: ImageVector,
-    accent: Color
-) {
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            horizontalAlignment = Alignment.Start
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.ExtraBold,
-                fontFamily = FontFamily.Monospace
-            )
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+    private fun updateStatusNotification(contentText: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID_STATUS, buildStatusNotification(contentText))
     }
-}
 
-@Composable
-fun GuideStep(number: String, text: String) {
-    Row(verticalAlignment = Alignment.Top) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
-            modifier = Modifier.size(22.dp)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Text(
-                    text = number,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-        }
-        Spacer(modifier = Modifier.width(10.dp))
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f)
-        )
-    }
-}
-
-fun formatByteCount(bytes: Long): String {
-    if (bytes < 1024) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024) return String.format(Locale.US, "%.1f KB", kb)
-    val mb = kb / 1024.0
-    if (mb < 1024) return String.format(Locale.US, "%.1f MB", mb)
-    val gb = mb / 1024.0
-    return String.format(Locale.US, "%.2f GB", gb)
-}
+    @Suppress("DEPRECATION")
+    private fun acquireLocks
