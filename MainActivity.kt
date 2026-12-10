@@ -1,4 +1,4 @@
-```kotlin
+
 package com.directbridge.app
 
 import android.Manifest
@@ -528,7 +528,7 @@ class DirectBridgeService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setContentTitle("DirectBridge Active in Background")
             .setContentText(contentText)
-            .setSmallIcon(android.R.drawable.stat_sys_tether_wifi)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .setContentIntent(openAppIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Broadcast", stopIntent)
@@ -541,4 +541,5 @@ class DirectBridgeService : Service() {
     }
 
     @Suppress("DEPRECATION")
-    private fun acquireLocks
+    private fun acquireLocks() {
+ 
